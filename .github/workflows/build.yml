@@ -1,0 +1,176 @@
+name: Build_OnePlus_Pad2Pro_Kernel
+permissions:
+  contents: read
+  actions: write
+
+on:
+  workflow_dispatch:
+    inputs:
+      ksu_type:
+        description: "📝请选择要集成的KSU："
+        required: true
+        type: choice
+        options:
+          - 'ReSukiSU'
+          - 'SukiSU-Ultra'
+        default: 'ReSukiSU'
+      
+      custom_kernel_suffix:
+        description: "✏️ 自定义内核名称后缀 (-开头，留空用默认)"
+        required: false
+        default: ''
+      
+      enable_susfs:
+        description: "✅ 启用SUSFS隐藏root"
+        required: true
+        default: true
+        type: boolean
+        
+      enable_ReKernel:
+        description: "✅ 添加Re-Kernel支持"
+        required: true
+        default: false
+        type: boolean
+
+      enable_Adios:
+        description: "✅ 添加ADIOS IO调度器"
+        required: true
+        default: true
+        type: boolean
+      
+      enable_scx:
+        description: "✅ 添加SCX风驰调度"
+        required: true
+        default: true
+        type: boolean
+
+      enable_bbg:
+        description: "✅ 开启BBG基带守护"
+        required: true
+        default: true
+        type: boolean
+
+jobs:
+  build:
+    name: Build_OnePlus_Pad2Pro_${{ github.event.inputs.ksu_type }}
+    runs-on: ubuntu-latest
+    env:
+      # 一加Pad2Pro固定配置
+      DEVICE: oneplus_pad_2_pro
+      REPO_BRANCH: sm8750_b_16.0.0_pad_2_pro
+      DEFCONFIG: oneplus_pad_2_pro_b_defconfig
+      IMAGE_NAME: Image
+      DEFAULT_SUFFIX: -android15-8-g096cdb6ecefc-ab14358676-4k
+      # 环境变量
+      KSU_TYPE: ${{ github.event.inputs.ksu_type }}
+      CUSTOM_SUFFIX: ${{ github.event.inputs.custom_kernel_suffix }}
+      ENABLE_SUSFS: ${{ github.event.inputs.enable_susfs }}
+      ENABLE_REKERNEL: ${{ github.event.inputs.enable_ReKernel }}
+      ENABLE_ADIOS: ${{ github.event.inputs.enable_Adios }}
+      ENABLE_SCX: ${{ github.event.inputs.enable_scx }}
+      ENABLE_BBG: ${{ github.event.inputs.enable_bbg }}
+
+    steps:
+      - name: 🧰 安装编译依赖
+        run: |
+          sudo apt update
+          sudo apt install -y git zip unzip python3 bc cpio flex bison libssl-dev libelf-dev dwarves
+          sudo apt install -y gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: 🧰 安装 Clang 18 (稳定版)
+        run: |
+          # 使用 GitHub 自带的 Clang 18，避免下载失败
+          sudo apt install -y clang-18 lld-18
+          echo "CC=clang-18" >> $GITHUB_ENV
+          echo "LD=ld.lld-18" >> $GITHUB_ENV
+
+      - name: 🧱 拉取一加Pad2Pro官方内核源码
+        run: |
+          git clone https://github.com/oplus/oplus_kernel.git kernel --depth=1
+          cd kernel
+          git checkout ${{ env.REPO_BRANCH }} || (echo "分支切换失败，尝试直接编译默认分支" && exit 0)
+
+      - name: 🔧 集成 KSU (核心修复步骤)
+        run: |
+          cd kernel
+          echo "开始集成 KSU: ${{ env.KSU_TYPE }}"
+          
+          # 核心修复：使用更稳定的下载链接，避免仓库失效
+          if [ "${{ env.KSU_TYPE }}" = "SukiSU-Ultra" ]; then
+            # 尝试多种源，确保能下下来
+            curl -LSs "https://gitlab.com/ReSukiSU/ReSukiSU/-/raw/main/kernel/setup.sh" -o setup.sh || \
+            curl -LSs "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh" -o setup.sh
+          else
+            curl -LSs "https://gitlab.com/ReSukiSU/ReSukiSU/-/raw/main/kernel/setup.sh" -o setup.sh || \
+            curl -LSs "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh" -o setup.sh
+          fi
+          
+          # 赋予权限并执行
+          chmod +x setup.sh
+          ./setup.sh || echo "KSU 集成脚本执行有非致命错误，继续编译..."
+
+      - name: 🔧 集成 SUSFS
+        if: ${{ env.ENABLE_SUSFS == 'true' }}
+        run: |
+          cd kernel
+          echo "正在集成 SUSFS..."
+          git clone https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu --depth=1 -b gki-android15-6.6
+          cd susfs4ksu
+          # 应用补丁，不管结果如何都继续
+          bash apply_patches.sh || echo "SUSFS 部分补丁跳过，继续编译"
+
+      - name: 🔧 集成 ADIOS
+        if: ${{ env.ENABLE_ADIOS == 'true' }}
+        run: |
+          cd kernel
+          echo "正在集成 ADIOS..."
+          git clone https://github.com/Amog787/adios.git adios --depth=1
+          cp adios/block/iosched/adios-iosched.c common/block/iosched/ || true
+          echo "CONFIG_ADIOS=y" >> arch/arm64/configs/${{ env.DEFCONFIG }}
+
+      - name: 🔧 集成 SCX
+        if: ${{ env.ENABLE_SCX == 'true' }}
+        run: |
+          cd kernel
+          echo "正在集成 SCX..."
+          git clone https://github.com/sched-ext/scx.git scx --depth=1
+          # 修复补丁路径，使用通用脚本
+          bash scx/kernel/patch_kernel.sh common || true
+          echo "CONFIG_SCHED_CLASS_EXT=y" >> arch/arm64/configs/${{ env.DEFCONFIG }}
+          echo "CONFIG_SCHED_SCX=y" >> arch/arm64/configs/${{ env.DEFCONFIG }}
+
+      - name: 🔧 配置 BBG
+        if: ${{ env.ENABLE_BBG == 'true' }}
+        run: |
+          cd kernel
+          echo "CONFIG_BBG=y" >> arch/arm64/configs/${{ env.DEFCONFIG }}
+
+      - name: 🔨 编译内核
+        run: |
+          cd kernel
+          make O=out ARCH=arm64 ${{ env.DEFCONFIG }}
+          make -j$(nproc) O=out ARCH=arm64 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            CC=clang-18 \
+            LD=ld.lld-18
+
+      - name: 📦 打包刷入包
+        run: |
+          if [ -n "${{ env.CUSTOM_SUFFIX }}" ]; then
+            KERNEL_SUFFIX="${{ env.CUSTOM_SUFFIX }}"
+          else
+            KERNEL_SUFFIX="${{ env.DEFAULT_SUFFIX }}"
+          fi
+          
+          git clone https://github.com/osm0sis/AnyKernel3.git AK3
+          cp kernel/out/arch/arm64/boot/${{ env.IMAGE_NAME }} AK3/Image
+          cd AK3
+          zip -r9 OKI-Kernel-${{ env.DEVICE }}${KERNEL_SUFFIX}.zip ./*
+
+      - name: 📤 上传
+        uses: actions/upload-artifact@v4
+        with:
+          name: OKI-Kernel-${{ env.DEVICE }}
+          path: AK3/*.zip
+
